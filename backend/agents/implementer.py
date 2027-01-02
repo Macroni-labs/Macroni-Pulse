@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from context.pipeline import optimize_context
 from meko import MekoAdapter
 from agents.providers.base import ProviderAdapter
 from agents.agent import BaseAgent
@@ -35,35 +36,45 @@ class ImplementerAgent(BaseAgent):
         plan = context.get("plan", "")
         repo_path = context.get("repo_path", ".")
         optimization_mode = context.get("optimization_mode", "full")
+        condition = context.get("condition", "baseline")
 
-        # 1. Retrieve relevant Meko context independently (own retrieval, not the researcher's).
-        memories = []
-        docs = []
-        try:
-            search = await self.meko.search_context(
-                task, task_category=context.get("task_category"), top_k=10
+        # Context strategy differs by condition:
+        #   baseline      -> no Meko, raw task input only (fair baseline).
+        #   meko-optimized -> full optimization pipeline via shared Meko datapack.
+        context_package = None
+        if condition == "meko-optimized":
+            context_package = await optimize_context(
+                task=task,
+                task_id=task_id,
+                meko=self.meko,
+                task_category=context.get("task_category"),
+                token_budget=context.get("token_budget"),
+                repo_path=repo_path,
             )
-            memories = search.memories
-            docs = search.documents
-            context["meko_available"] = True
-        except Exception:  # pragma: no cover - graceful degradation
-            memories = []
-            docs = []
+            context["meko_available"] = context_package.meko_available
+        else:
             context["meko_available"] = False
 
-        # 2. Build the implementation prompt emphasizing reuse & minimal change.
+        selected = (
+            context_package.selected_items if context_package else []
+        )
+        removed = context_package.removed_items if context_package else []
+        summary = context_package.summary if context_package else None
+
+        # Build the implementation prompt emphasizing reuse & minimal change.
         impl_prompt = self._build_impl_prompt(
-            task, plan, memories, docs, repo_path, optimization_mode
+            task, plan, selected, removed, summary, repo_path, optimization_mode,
+            context_package,
         )
 
-        # 3. Call the provider to implement.
+        # Call the provider to implement.
         text, usage = await self.provider.complete(
             [{"role": "user", "content": impl_prompt}],
             run_id=context.get("run_id", self.agent_id),
             agent_id=self.agent_id,
         )
 
-        # 4. Record what was implemented (best-effort knowledge share).
+        # Record what was implemented (best-effort knowledge share).
         try:
             await self.meko.add_knowledge(
                 content=f"Implementation for task {task_id}: {task}\n\n{text[:2000]}",
@@ -77,26 +88,42 @@ class ImplementerAgent(BaseAgent):
         result = {
             "task_id": task_id,
             "implementation": text,
-            "memories_retrieved": len(memories),
-            "documents_retrieved": len(docs),
-            "meko_available": context.get("meko_available", True),
+            "memories_retrieved": len(selected),
+            "context_removed_as_redundant": len(removed),
+            "context_token_budget": context_package.token_budget if context_package else None,
+            "context_estimated_tokens": context_package.estimated_tokens if context_package else 0,
+            "meko_available": context.get("meko_available", False),
+            "meko_adapter": self.meko.name,
             "optimization_mode": optimization_mode,
+            "context_package": context_package.to_dict() if context_package else None,
         }
         return text, usage
 
     def _build_impl_prompt(
-        self, task, plan, memories, docs, repo_path, mode
+        self, task, plan, selected, removed, summary, repo_path, mode,
+        context_package=None,
     ) -> str:
-        mem_block = "\n".join(f"- [{m.source}] {m.content}" for m in memories[:5]) or "(none)"
-        doc_block = "\n".join(f"- {d.title}" for d in docs[:5]) or "(none)"
+        mem_block = "\n".join(
+            f"- [{i.source}] {i.content}" for i in selected[:5]
+        ) or "(none)"
+        removed_block = "\n".join(
+            f"- [{i.source}] {i.content[:80]}..." for i in removed[:5]
+        ) or "(none)"
+        budget_line = ""
+        if context_package:
+            budget_line = (
+                f"\nContext token budget: {context_package.token_budget}\n"
+                f"Estimated context tokens: {context_package.estimated_tokens}\n"
+            )
         return (
             f"You are the Implementer agent of Macroni Pulse.\n"
             f"Task: {task}\n"
             f"Repository: {repo_path}\n"
-            f"Optimization mode: {mode}\n\n"
+            f"Optimization mode: {mode}{budget_line}"
             f"Plan (from Researcher):\n{plan}\n\n"
-            f"Relevant Meko memories:\n{mem_block}\n\n"
-            f"Relevant docs:\n{doc_block}\n\n"
+            f"Optimized context (selected, de-duplicated, relevance-filtered):\n{mem_block}\n\n"
+            f"Context removed as redundant:\n{removed_block}\n\n"
+            f"Context summary:\n{summary or '(none)'}\n\n"
             "Implement the change following these rules:\n"
             "1. Reuse existing code, components and dependencies before adding new ones.\n"
             "2. Make the smallest complete change that fully solves the task.\n"
