@@ -208,7 +208,6 @@ def analyze_project(root: str = ".") -> ProjectSnapshot:
         test_dirs=sorted(set(test_dirs)),
     )
 
-
 # --------------------------------------------------------------------------- #
 # Relevance filtering
 # ---------------------------------------------------------------------------
@@ -507,4 +506,3 @@ async def optimize_context(
             "budget_limitation": limitation,
         },
     )
-
