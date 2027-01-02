@@ -208,7 +208,6 @@ def analyze_project(root: str = ".") -> ProjectSnapshot:
         test_dirs=sorted(set(test_dirs)),
     )
 
-
 # --------------------------------------------------------------------------- #
 # Relevance filtering
 # ---------------------------------------------------------------------------
@@ -415,4 +414,95 @@ def fallback_context(
         estimated_tokens=estimate_tokens(task),
         meko_available=False,
         meko_unavailable_reason=reason,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Full optimization pipeline entry point
+# ---------------------------------------------------------------------------
+
+
+async def optimize_context(
+    *,
+    task: str,
+    task_id: str,
+    meko,
+    task_category: str | None = None,
+    token_budget: int | None = None,
+    repo_path: str = ".",
+) -> ContextPackage:
+    """Run the full context optimization pipeline for a task.
+
+    Steps: classification -> project analysis -> Meko retrieval -> relevance
+    filtering -> deduplication -> summarization -> token budget validation.
+
+    Returns a :class:`ContextPackage`. On Meko outage returns a fallback
+    package marked meko_available=False (never reported as a live Meko run).
+    """
+    category = task_category or classify_task(task)
+
+    # Project context analysis (repo intelligence).
+    try:
+        snapshot = analyze_project(repo_path)
+    except Exception:  # pragma: no cover - defensive
+        snapshot = analyze_project(".")
+
+    # Meko retrieval. On outage, degrade to fallback.
+    meko_available = True
+    meko_reason = None
+    memories: list[RetrievedItem] = []
+    try:
+        health = await meko.validate_connection()
+        if not health.reachable:
+            meko_available = False
+            meko_reason = health.error or "Meko unreachable"
+        else:
+            search = await meko.search_context(task, task_category=category, top_k=20)
+            for m in search.memories:
+                memories.append(RetrievedItem(
+                    id=m.id, content=m.content, source=m.source, kind="memory",
+                    relevance_score=m.relevance_score, path=m.metadata.get("path"),
+                    tokens=estimate_tokens(m.content),
+                ))
+            for d in search.documents:
+                memories.append(RetrievedItem(
+                    id=d.id, content=d.content, source=d.title, kind="document",
+                    path=d.path, tokens=estimate_tokens(d.content),
+                ))
+    except Exception as exc:  # pragma: no cover - Meko outage
+        meko_available = False
+        meko_reason = str(exc)
+
+    if not meko_available:
+        fb = fallback_context(task, category, meko_reason or "Meko unavailable")
+        fb.task_id = task_id
+        return fb
+
+    # Relevance filtering.
+    filtered = filter_by_relevance(memories, task, category, max_items=20)
+
+    # Deduplication (source references preserved).
+    kept, removed = deduplicate(filtered)
+
+    # Summarization.
+    summary = summarize_context(kept, task)
+
+    # Token budget validation (never truncates blindly).
+    final_items, estimated, limitation = validate_token_budget(kept, token_budget)
+
+    return ContextPackage(
+        task_id=task_id,
+        task_category=category,
+        selected_items=final_items,
+        removed_items=removed,
+        summary=summary,
+        token_budget=token_budget,
+        estimated_tokens=estimated,
+        meko_available=True,
+        meko_unavailable_reason=limitation,
+        metadata={
+            "project_language": snapshot.language,
+            "project_file_count": snapshot.file_count,
+            "budget_limitation": limitation,
+        },
     )

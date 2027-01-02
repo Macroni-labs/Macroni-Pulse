@@ -21,6 +21,7 @@ from agents.orchestrator import JobState, Orchestrator
 from accounting.token_meter import TokenMeter
 from accounting.usage_record import UsageRecord
 from database.db import Database
+from evaluation.quality import evaluate_task_output
 
 
 class ExperimentState(str, Enum):
@@ -242,16 +243,37 @@ class ExperimentEngine:
             summary = meter.summary()
             exp.tests_passed = summary.get("total_tests_passed")
 
-            # Quality gate (Milestone 8 will replace with a real evaluator).
-            # For now: completed = quality acceptable unless an agent failed.
+            # Quality gate: evaluate the implementer's output against the task.
+            implementer = job.agent_results.get("implementer")
+            quality_criteria = context.get("quality_criteria", [])
+            tests_total = context.get("tests_total")
+            if implementer and implementer.status == "completed":
+                qr = evaluate_task_output(
+                    task_id=exp.task_id,
+                    condition=exp.condition,
+                    output=implementer.output or "",
+                    tests_passed=summary.get("total_tests_passed"),
+                    tests_total=tests_total,
+                    quality_criteria=quality_criteria,
+                    threshold=context.get(
+                        "quality_threshold",
+                        0.75,
+                    ),
+                )
+                exp.quality_score = qr.overall_score
+                exp.result["quality_gate"] = qr.to_dict()
+
+            # Completed unless an agent failed or quality is unacceptable.
             if any(
                 ar.status == "failed" for ar in job.agent_results.values()
             ):
                 exp.state = ExperimentState.FAILED
                 exp.error = "one or more agents failed"
+            elif implementer and exp.quality_score is not None and exp.quality_score < 0.75:
+                exp.state = ExperimentState.COMPLETED
+                exp.error = "quality below acceptance threshold"
             else:
                 exp.state = ExperimentState.COMPLETED
-                exp.quality_score = 1.0  # placeholder; replaced by real evaluator
 
         except asyncio.CancelledError:
             exp.state = ExperimentState.CANCELLED

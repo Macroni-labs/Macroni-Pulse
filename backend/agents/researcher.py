@@ -36,21 +36,26 @@ class ResearcherAgent(BaseAgent):
     async def _run(self, task_id: str, task: str, context: dict) -> tuple[str, dict]:
         repo_path = context.get("repo_path", ".")
         task_category = context.get("task_category")
+        condition = context.get("condition", "baseline")
 
         # 1. Retrieve useful project knowledge from Meko (independent retrieval).
+        # Baseline condition does NOT use Meko (fair no-context baseline).
         memories = []
         docs = []
-        try:
-            search = await self.meko.search_context(task, task_category=task_category, top_k=10)
-            memories = search.memories
-            docs = search.documents
-        except Exception as exc:  # pragma: no cover - Meko outage is recorded, not fatal
-            # Meko unavailable: degrade gracefully; researcher notes it.
-            memories = []
-            docs = []
-            context["meko_available"] = False
+        if condition == "meko-optimized":
+            try:
+                search = await self.meko.search_context(
+                    task, task_category=task_category, top_k=10
+                )
+                memories = search.memories
+                docs = search.documents
+                context["meko_available"] = True
+            except Exception as exc:  # pragma: no cover - Meko outage
+                memories = []
+                docs = []
+                context["meko_available"] = False
         else:
-            context["meko_available"] = True
+            context["meko_available"] = False
 
         # 2. Identify existing implementations in the repo (repo intelligence).
         existing = context.get("existing_implementations", [])
@@ -66,15 +71,17 @@ class ResearcherAgent(BaseAgent):
         )
 
         # 5. Save verified findings into Meko (the plan itself is a finding).
-        try:
-            await self.meko.add_knowledge(
-                content=f"Plan for task {task_id}: {task}\n\n{text}",
-                source=f"researcher:{self.agent_id}",
-                tags=["plan", task_id],
-                verified=False,  # plan is a proposal, verified by reviewer later
-            )
-        except Exception:  # pragma: no cover - best effort
-            pass
+        # Only in the optimized condition, to avoid leaking baseline context.
+        if condition == "meko-optimized":
+            try:
+                await self.meko.add_knowledge(
+                    content=f"Plan for task {task_id}: {task}\n\n{text}",
+                    source=f"researcher:{self.agent_id}",
+                    tags=["plan", task_id],
+                    verified=False,  # plan is a proposal, verified by reviewer later
+                )
+            except Exception:  # pragma: no cover - best effort
+                pass
 
         result = {
             "task_id": task_id,
